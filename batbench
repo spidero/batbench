@@ -22,7 +22,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 SYSFS = os.environ.get("BATBENCH_SYSFS", "/sys/class/power_supply")
 BACKLIGHT = "/sys/class/backlight"
 PHASE = 25.0  # seconds of rest, then of burst, in one resistance pulse

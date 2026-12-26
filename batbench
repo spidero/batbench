@@ -534,6 +534,19 @@ def find_run(ref):
 # ---------------------------------------------------------------- analysis
 
 ABRUPT = (None, "terminated")
+MAX_W = 300.0  # no laptop battery delivers more; a bigger reading is a glitch
+JUMP = 5.0  # points the charge may fall in one reading before it counts as a gauge jump
+
+
+def discharging(s):
+    """False for a sample taken while charging or holding an impossible reading."""
+    for r in s["b"].values():
+        if r.get("s") == "Charging":
+            return False
+        p = r.get("p")
+        if p is not None and not 0 <= p <= MAX_W:
+            return False
+    return True
 
 
 def pct_nearest(v, q):
@@ -542,11 +555,17 @@ def pct_nearest(v, q):
 
 
 def analyse(run):
-    meta, S = run["meta"], run["samples"]
+    meta = run["meta"]
+    # Plugging the charger in often yields one or two absurd readings (hundreds of watts, a 0% charge);
+    # they are no part of the discharge.
+    S = [s for s in run["samples"] if discharging(s)]
     maxgap = 3 * meta.get("interval", 5) + 2
     reason = run["end"]["reason"] if run["end"] else None
+    if reason == "target" and run["samples"] and not discharging(run["samples"][-1]):
+        reason = "ac"  # logs from 0.1.0 took the charger's 0% flash for the target
     a = {"reason": reason, "samples": len(S), "batteries": {}, "findings": [], "soc_series": [], "power_series": [],
-         "volt_series": {}, "gap_s": 0.0, "gaps": 0, "health": None, "est": None}
+         "volt_series": {}, "gap_s": 0.0, "gaps": 0, "health": None, "est": None,
+         "dropped": len(run["samples"]) - len(S)}
     if not S:
         return a
     a["elapsed"] = S[-1]["t"] - S[0]["t"]
@@ -572,13 +591,22 @@ def analyse(run):
         rows = [(s["t"], s["b"][name]) for s in S if name in s["b"]]
         if not rows:
             continue
+        steps = [x["c"] - y["c"] for (t0, x), (t1, y) in zip(rows, rows[1:])
+                 if t1 - t0 <= maxgap and x.get("c") is not None and y.get("c") is not None]
+        jump = max(JUMP, 10 * statistics.median(steps)) if steps else JUMP
+        jumps = []
         for (t0, x), (t1, y) in zip(rows, rows[1:]):
             if t1 - t0 > maxgap or None in (x.get("p"), y.get("p"), x.get("c"), y.get("c")):
                 continue
             h = (t1 - t0) / 3600
             wh += (x["p"] + y["p"]) / 2 * h
             ah += ((x.get("i") or 0) + (y.get("i") or 0)) / 2 * h
-            drop += x["c"] - y["c"]
+            d = x["c"] - y["c"]
+            if d >= jump:
+                # No energy came with these points: the gauge was wrong, the battery did not use them.
+                jumps.append({"t": t1, "from": x["c"], "to": y["c"]})
+                d = 0.0
+            drop += d
             counted += 1
             derived += bool(y.get("x"))
         last = rows[-1][1]
@@ -586,7 +614,7 @@ def analyse(run):
         vcell = last["v"] / cells if cells and last.get("v") else None
         b = {"wh": wh, "ah": ah, "drop": drop, "design": info.get("design"), "gauge": info.get("full"),
              "derived": counted > 0 and derived > counted / 2, "vcell_end": vcell, "cycles": info.get("cycles"),
-             "est": None, "method": None, "health": None}
+             "est": None, "method": None, "health": None, "jumps": jumps}
         b["gauge_health"] = b["gauge"] / b["design"] * 100 if b["gauge"] and b["design"] else None
         volts = [(r["c"], r["v"]) for _, r in rows if r.get("v") and r.get("c") is not None]
         a["volt_series"][name] = volts
@@ -643,7 +671,17 @@ def analyse(run):
     return a
 
 
-def find_cliffs(series, maxgap, points=4.0, window=60.0):
+def find_cliffs(series, maxgap, points=4.0, window=60.0, factor=3.0):
+    """Falls of at least `points`, and `factor` times the run's usual rate, within `window` seconds."""
+    # A small battery under load loses several points a minute quite normally, so the bar follows the run's own
+    # rate. Single-reading jumps are left out of that rate, or they would hide themselves.
+    fall = span = 0.0
+    for (t0, c0), (t1, c1) in zip(series, series[1:]):
+        if 0 < t1 - t0 <= maxgap and c0 - c1 < JUMP:
+            fall += c0 - c1
+            span += t1 - t0
+    if span > 0 and fall > 0:
+        points = max(points, factor * fall / span * window)
     out, i, skip = [], 0, -1.0
     for j in range(len(series)):
         while series[j][0] - series[i][0] > window:
@@ -654,7 +692,7 @@ def find_cliffs(series, maxgap, points=4.0, window=60.0):
             end = j
             while end + 1 < len(series) and series[end + 1][0] - series[i][0] <= window:
                 end += 1
-            out.append({"t": series[i][0], "from": series[i][1], "to": series[end][1]})
+            out.append({"t": series[i][0], "t1": series[end][0], "from": series[i][1], "to": series[end][1]})
             skip = series[end][0] + window
     return out
 
@@ -712,9 +750,19 @@ def findings(a, run):
     if a["reason"] in ABRUPT and a.get("soc1") is not None and a["soc1"] > 10:
         out.append(("bad", ("The log stops abruptly at %.0f%%. If you did not switch the laptop off yourself, the "
                              "battery collapsed under load.") % a["soc1"]))
-    for c in a.get("cliffs", [])[:3]:
+    jumps = [(n, j) for n, b in a["batteries"].items() for j in b.get("jumps", [])]
+    t0 = run["samples"][0]["t"] if run["samples"] else 0.0
+    for n, j in jumps[:3]:
+        out.append(("bad", ("%s: the charge jumped from %.0f%% to %.0f%% in one reading, %s into the test. No energy "
+                            "came with it, so the capacity leaves it out, but the laptop may shut down at %.0f%%.")
+                    % (n, j["from"], j["to"], hms(j["t"] - t0), j["from"])))
+    cliffs = [c for c in a.get("cliffs", []) if not any(c["t"] <= j["t"] <= c["t1"] for _, j in jumps)]
+    for c in cliffs[:3]:
         out.append(("bad", ("Charge fell from %.0f%% to %.0f%% within a minute, %s into the test: a sign of a weak "
-                             "cell or a wrong gauge.") % (c["from"], c["to"], hms(c["t"]))))
+                             "cell or a wrong gauge.") % (c["from"], c["to"], hms(c["t"] - t0))))
+    if a.get("dropped"):
+        out.append(("info", "%d reading(s) taken while charging or with impossible values were left out."
+                    % a["dropped"]))
     ge = a.get("gauge_error")
     if ge and abs(ge[0]) >= 8:
         out.append(("warn", "The percentage is uneven: it reads up to %.0f points %s around %.0f%%."
@@ -1130,7 +1178,7 @@ def run_test(args, kind="discharge"):
         load.start(need_burst=bool(pulse))
         t0 = bootclock()
         asleep = bootclock() - time.monotonic()
-        next_s, prev, ac_hits, bad, fulls = 0.0, None, 0, 0, {}
+        next_s, prev, ac_hits, bad, fulls, lows = 0.0, None, 0, 0, {}, []
         last_line = -1e9
         with keys:
             if live:
@@ -1167,7 +1215,9 @@ def run_test(args, kind="discharge"):
                         log.put(s)
                         st["last"] = s
                         st["soc"].append((t, soc))
-                        if p is not None:
+                        ok = discharging(s)
+                        lows = (lows + [soc])[-2:] if ok else []
+                        if p is not None and ok:
                             st["power"].append((t, p))
                             if prev and t - prev[0] <= 3 * args.interval + 2:
                                 st["wh"] += (prev[1] + p) / 2 * (t - prev[0]) / 3600
@@ -1182,9 +1232,9 @@ def run_test(args, kind="discharge"):
                             last_line = t
                             print("%s  %5.1f%%  %s  %s" % (hms(t).rjust(8), soc, num(p, " W").rjust(8),
                                                           num(st["wh"], " Wh", 2)), flush=True)
-                        # Two in a row, so one glitched reading at start or end does not decide.
-                        low = [y for _, y in st["soc"][-2:]]
-                        if len(low) == 2 and max(low) <= args.stop_at:
+                        # Two discharging readings in a row, so one glitched reading at start or end does not
+                        # decide; plugging the charger in may flash 0% just before the status changes.
+                        if len(lows) == 2 and max(lows) <= args.stop_at:
                             reason = "target"
                             break
                         temps = [r["T"] for r in b.values() if r.get("T")]
@@ -1357,7 +1407,7 @@ def cmd_export(args):
 
 
 def demo_records():
-    """A made-up worn battery: gauge claims 48 Wh, really holds about 43, collapses near 20%."""
+    """A made-up worn battery: gauge claims 48 Wh, really holds about 43, jumps from 21% to 10%."""
     import random
     rnd = random.Random(7)
     design, gauge = 57.0, 48.0
@@ -1385,7 +1435,7 @@ def demo_records():
             yield {"k": "end", "t": t, "reason": "target"}
             return
         dt = 1.0 if ph else 10.0
-        e -= w * dt / 3600 / 0.97
+        e -= w * dt / 3600 / 0.9
         t += dt
 
 

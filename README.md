@@ -44,7 +44,11 @@ During a test: `q` stops, `m` adds a mark.
   (`charge_*` in sysfs) are judged in Ah, the others in Wh.
 - If the battery runs out completely, the delivered energy is used directly.
 - Every reading is synced to disk, so a sudden power loss does not lose the test. `batbench report` still works.
-- Suspend and stalls are detected and left out.
+- Suspend and stalls are detected and left out, and so are readings taken while charging or with impossible values
+  (plugging the charger in often produces a few).
+- If the percentage jumps several points in one reading with no energy behind it, the report says so and the jump is
+  not counted towards the capacity. A sudden fall that is fast for this battery, not just a few points, is reported
+  as a possible weak cell.
 - `--pulse` alternates 25 s of rest with 25 s of full CPU and computes ΔV/ΔI.
 
 ## Limits

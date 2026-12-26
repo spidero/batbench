@@ -96,6 +96,46 @@ class Analysis(unittest.TestCase):
         self.assertEqual((c[0]["from"], c[0]["to"]), (50.0, 38.0))
         self.assertEqual(bb.find_cliffs([(i * 10.0, 100 - i * 0.3) for i in range(300)], 32), [])
 
+    def test_charger_glitch_at_end_is_left_out(self):
+        # As logged by a real ideapad: 0% one reading before the plug-in, then "Charging" at -471 W.
+        clean = bb.analyse(make_run())
+        r = make_run()
+        last = r["samples"][-1]
+        b = dict(last["b"]["BAT0"], c=0.0, e=0.0)
+        r["samples"].append(dict(t=last["t"] + 10, d=0, b={"BAT0": b}))
+        r["samples"].append(dict(t=last["t"] + 20, d=0, b={"BAT0": dict(b, s="Charging", p=-471.0, i=-64.0)}))
+        a = bb.analyse(r)
+        self.assertEqual(a["reason"], "ac")
+        self.assertEqual(a["dropped"], 1)
+        self.assertAlmostEqual(a["p_mean"], 10.0, delta=0.01)
+        self.assertAlmostEqual(a["est"], clean["est"], delta=0.1)
+        self.assertTrue(any("jumped" in t for _, t in a["findings"]))
+
+    def test_impossible_power_is_left_out(self):
+        r = make_run()
+        r["samples"][50]["b"]["BAT0"]["p"] = 5000.0
+        a = bb.analyse(r)
+        self.assertEqual(a["dropped"], 1)
+        self.assertLess(a["p_max"], 11)
+
+    def test_jump_is_left_out_of_capacity(self):
+        r = make_run(real=35)
+        for s in r["samples"]:
+            if s["b"]["BAT0"]["c"] < 20:
+                s["b"]["BAT0"]["c"] -= 10
+        a = bb.analyse(r)
+        self.assertAlmostEqual(a["est"], 35, delta=0.2)
+        self.assertEqual(len(a["batteries"]["BAT0"]["jumps"]), 1)
+        found = [t for _, t in a["findings"] if "jumped" in t or "within a minute" in t]
+        self.assertEqual(len(found), 1)  # reported once, not again as a cliff
+
+    def test_no_cliff_on_small_battery_under_load(self):
+        # 6 Wh at 11 W: about 4 points a minute, smoothly; the old fixed bar of 4 cried wolf.
+        s = [(i * 5.0, 99 - i * 0.33 + (0.4 if i % 12 < 6 else 0)) for i in range(280)]
+        self.assertEqual(bb.find_cliffs(s, 17), [])
+        s = [(t, c - (15 if t > 700 else 0)) for t, c in s]
+        self.assertEqual(len(bb.find_cliffs(s, 17)), 1)
+
     def test_empty_run(self):
         r = make_run()
         r["samples"] = []
@@ -166,7 +206,7 @@ class Controller(unittest.TestCase):
 class Live(unittest.TestCase):
     """The real program against a fake sysfs that drains in seconds."""
 
-    def drive(self, args, plug=None, kill=None):
+    def drive(self, args, plug=None, kill=None, glitch=False):
         with tempfile.TemporaryDirectory() as d:
             sysfs = os.path.join(d, "ps")
             battery(sysfs)
@@ -178,6 +218,13 @@ class Live(unittest.TestCase):
                 while not stop.wait(0.2):
                     e = max(1.0, e - 2.0)
                     st = "Charging" if plug and time.time() - t0 > plug else "Discharging"
+                    if glitch and st == "Charging":
+                        if e > 0:  # the plug-in flashes 0% before the status changes, then reads nonsense
+                            e = 0.0
+                            put(os.path.join(sysfs, "BAT0"), energy_now=0)
+                            time.sleep(0.5)
+                        put(os.path.join(sysfs, "BAT0"), energy_now=0, status=st, power_now=471000000)
+                        continue
                     put(os.path.join(sysfs, "BAT0"), energy_now=int(e * 1e6), status=st)
             th = threading.Thread(target=drain)
             th.start()
@@ -205,6 +252,11 @@ class Live(unittest.TestCase):
     def test_stops_when_plugged_in(self):
         r, _ = self.drive(["test", "--interval", "1"], plug=2)
         self.assertEqual(r["result"]["reason"], "ac")
+
+    def test_charger_glitch_is_not_the_target(self):
+        r, _ = self.drive(["test", "--interval", "1"], plug=2, glitch=True)
+        self.assertEqual(r["result"]["reason"], "ac")
+        self.assertLess(r["result"]["p_max"], 100)
 
     def test_ctrl_c(self):
         r, out = self.drive(["test", "--interval", "1"], kill=(3, signal.SIGINT))

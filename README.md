@@ -47,7 +47,8 @@ During a test: `q` stops, `m` adds a mark.
 - Suspend and stalls are detected and left out, and so are readings taken while charging or with impossible values
   (plugging the charger in often produces a few).
 - If the percentage jumps several points in one reading with no energy behind it, the report says so and the jump is
-  not counted towards the capacity. A sudden fall that is fast for this battery, not just a few points, is reported
+  not counted towards the capacity. If it drops to 0% that way, the full runtime is given up to that point, since the
+  laptop shuts down there. A sudden fall that is fast for this battery, not just a few points, is reported
   as a possible weak cell.
 - `--pulse` alternates 25 s of rest with 25 s of full CPU and computes ΔV/ΔI.
 

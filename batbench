@@ -6,6 +6,7 @@ One file, Python 3.8+, no dependencies, no root needed.
 """
 import argparse
 import csv
+import fcntl
 import glob
 import hashlib
 import html
@@ -479,6 +480,8 @@ class Log:
     def __init__(self, path):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         self.path, self.f = path, open(path, "x")
+        # Held while the test runs; the kernel drops it however the process ends, even on kill -9.
+        fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def put(self, rec):
         self.f.write(json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n")
@@ -511,6 +514,20 @@ def load_run(path):
     if not run["meta"]:
         die("%s is not a batbench run" % path)
     return run
+
+
+def still_running(run):
+    """No end record, but a batbench process still holds the log: a test in progress, not a cut-off log."""
+    if run["end"] or not run.get("path"):
+        return False
+    try:
+        with open(run["path"]) as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def all_runs():
@@ -560,7 +577,7 @@ def analyse(run):
     # they are no part of the discharge.
     S = [s for s in run["samples"] if discharging(s)]
     maxgap = 3 * meta.get("interval", 5) + 2
-    reason = run["end"]["reason"] if run["end"] else None
+    reason = run["end"]["reason"] if run["end"] else "running" if still_running(run) else None
     if reason == "target" and run["samples"] and not discharging(run["samples"][-1]):
         reason = "ac"  # logs from 0.1.0 took the charger's 0% flash for the target
     a = {"reason": reason, "samples": len(S), "batteries": {}, "findings": [], "soc_series": [], "power_series": [],
@@ -646,6 +663,11 @@ def analyse(run):
                  p_min=min(pw), p_max=max(pw))
         mean = a["wh"] / (a["active"] / 3600) if a["active"] > 0 and a["wh"] > 0 else a["p_mean"]
         a["runtime_full"] = a["est"] / mean * 3600 if a["est"] and mean > 0 else None
+        # A gauge that drops to empty early shuts the laptop down early: what is left at that point is not usable.
+        a["empty_at"] = max((j["from"] for b in a["batteries"].values() for j in b["jumps"] if j["to"] <= 1),
+                            default=None)
+        if a["runtime_full"] and a["empty_at"]:
+            a["runtime_full"] *= 1 - a["empty_at"] / 100
 
     # How evenly does the percentage fall per Wh really delivered?
     drop = (a["soc0"] or 0) - (a["soc1"] or 0)
@@ -665,7 +687,10 @@ def analyse(run):
             if abs(d) > abs(worst[0]):
                 worst = (d, soc)
         a["gauge_error"] = worst
-    a["cliffs"] = find_cliffs(a["soc_series"], maxgap)
+    # A gauge that changes its full capacity moves the percentage with it; that is no fall of the battery.
+    regauged = [e["t"] for e in run["events"] if e.get("k") == "gauge"]
+    a["cliffs"] = [c for c in find_cliffs(a["soc_series"], maxgap)
+                   if not any(c["t"] - maxgap <= t <= c["t1"] for t in regauged)]
     a["resistance"] = resistance(S, meta)
     a["findings"] = findings(a, run)
     return a
@@ -792,6 +817,7 @@ REASONS = {
     "temp": "battery too hot",
     "terminated": "terminated (shutdown?)",
     "error": "battery stopped responding",
+    "running": "still running",
     None: "log cut off (power lost, or still running)",
 }
 METHODS = {
@@ -845,8 +871,8 @@ def report_rows(run, a):
             rows.append(("Gauge says " + n, "%.1f Wh (%.0f%%)" % (b["gauge"], b["gauge_health"])
                          + (", %d cycles" % b["cycles"] if b["cycles"] else "")))
     if a.get("runtime_full"):
-        rows.append(("Full runtime", "≈ " + hms(a["runtime_full"])
-                     + " at this load"))
+        rows.append(("Full runtime", "≈ " + hms(a["runtime_full"]) + " at this load"
+                     + (", until the gauge drops to 0%% at %.0f%%" % a["empty_at"] if a.get("empty_at") else "")))
     for n, (r, cells, k) in avg_resistance(a).items():
         t = "%.0f mΩ" % r
         if cells:

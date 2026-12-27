@@ -5,6 +5,9 @@ the battery really delivers, and tells you whether the percentage in your panel 
 
 One Python file. No dependencies, no root, no daemon.
 
+> **Status: alpha.** It works and is tested, but it has met only a few real laptops so far, and the report format may
+> still change. Reports from other machines are very welcome.
+
 ## Install
 
 ```sh
@@ -54,7 +57,7 @@ During a test: `q` stops, `m` adds a mark.
 
 ## Limits
 
-- Early version: tested against simulated batteries, not yet on a range of real laptops. Reports are welcome.
+- Alpha: tested against simulated batteries and on one real laptop so far, not yet on a range of them.
 - Readings come from the battery's own sensors. A wrong current sensor gives a wrong result.
 - A run of 10 to 40 points is only a rough estimate; 80 points or more is reliable. Best is 100% to 5%.
 - Resistance includes slow polarisation, so it is higher than a 1 kHz meter shows. Use it to compare with itself.

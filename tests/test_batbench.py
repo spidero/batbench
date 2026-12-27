@@ -136,6 +136,39 @@ class Analysis(unittest.TestCase):
         s = [(t, c - (15 if t > 700 else 0)) for t, c in s]
         self.assertEqual(len(bb.find_cliffs(s, 17)), 1)
 
+    def test_run_in_progress_is_not_cut_off(self):
+        r = make_run(stop=60, reason=None)
+        with tempfile.TemporaryDirectory() as d:
+            log = bb.Log(os.path.join(d, "run.jsonl"))
+            for rec in [dict(r["meta"], k="meta")] + [dict(x, k="s") for x in r["samples"]]:
+                log.put(rec)
+            a = bb.analyse(bb.load_run(log.path))
+            self.assertEqual(a["reason"], "running")
+            self.assertFalse(any("abruptly" in t for _, t in a["findings"]))
+            log.f.close()  # the writer is gone without an end record: the power went out
+            a = bb.analyse(bb.load_run(log.path))
+            self.assertIsNone(a["reason"])
+            self.assertTrue(any("abruptly" in t for _, t in a["findings"]))
+
+    def test_runtime_ends_where_the_gauge_drops_to_zero(self):
+        r = make_run(stop=10)
+        last = r["samples"][-1]
+        r["samples"].append(dict(t=last["t"] + 10, d=0, b={"BAT0": dict(last["b"]["BAT0"], c=0.0, e=0.0)}))
+        a = bb.analyse(r)
+        self.assertAlmostEqual(a["empty_at"], 10, delta=0.1)
+        self.assertAlmostEqual(a["runtime_full"], 50 / 10 * 0.9 * 3600, delta=60)
+
+    def test_regauging_is_no_cliff(self):
+        r = make_run()
+        for k, s in enumerate(r["samples"]):
+            x = s["b"]["BAT0"]
+            x["c"] -= 2.2 * min(2, max(0, k - 4))
+            x["e"] = x["c"] * x["f"] / 100
+        self.assertTrue(any("within a minute" in t for _, t in bb.analyse(r)["findings"]))
+        r["events"] = [{"k": "gauge", "t": r["samples"][5]["t"], "battery": "BAT0", "from": 50, "to": 52}]
+        a = bb.analyse(r)
+        self.assertFalse(any("within a minute" in t for _, t in a["findings"]))
+
     def test_empty_run(self):
         r = make_run()
         r["samples"] = []
